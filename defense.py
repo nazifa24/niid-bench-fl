@@ -63,30 +63,35 @@ def evaluate(model, dataloader, device):
     return correct / total
 
 # -------------------------
-# FLShield defense
+# FLShield defense 
 # -------------------------
-def flshield_defense(local_weights, global_model, val_dataset, num_clusters=5, bijective=False):
+def flshield_defense(local_weights, global_model, val_dataset, num_clusters=3, bijective=False, device='cpu'):
     """
-    FLShield-style defense:
-    - Cluster client updates.
-    - Select best cluster by validation accuracy.
-    - Return aggregated state_dict.
-    - Supports bijective FLShield if bijective=True.
+    FLShield-style defense with NaN handling:
+    - Flatten client updates
+    - Replace NaNs/Infs with 0
+    - Cluster updates (KMeans)
+    - Aggregate best cluster by validation accuracy
     """
     try:
-        # Flatten client updates
-        updates = np.array([flatten_weights(w) for w in local_weights])
+        # Flatten weights
+        updates = np.array([flatten_weights(w) for w in local_weights], dtype=np.float32)
 
-        # Optionally apply bijective transformation (placeholder)
+        # Replace NaNs/Infs
+        updates = np.nan_to_num(updates)
+
+        # Optional standardization
         if bijective:
-            # Example: simple normalization or other bijective mapping
-            updates = (updates - updates.mean(axis=0)) / (updates.std(axis=0) + 1e-8)
+            mean = updates.mean(axis=0)
+            std = updates.std(axis=0) + 1e-8
+            updates = (updates - mean) / std
 
-        # KMeans clustering
+        print(f"[FLShield] Starting KMeans clustering with {num_clusters} clusters...")
         kmeans = KMeans(n_clusters=num_clusters, random_state=0, n_init=10).fit(updates)
         labels = kmeans.labels_
+        print("[FLShield] KMeans completed.")
 
-        # Evaluate cluster representatives
+        # Evaluate clusters
         cluster_scores = []
         for c in range(num_clusters):
             members = [local_weights[i] for i in range(len(local_weights)) if labels[i] == c]
@@ -95,34 +100,93 @@ def flshield_defense(local_weights, global_model, val_dataset, num_clusters=5, b
                 continue
             agg_w = average_weights(members)
             global_model.load_state_dict(agg_w)
-            acc = evaluate(global_model, DataLoader(val_dataset, batch_size=256),
-                           device=next(global_model.parameters()).device)
+            acc = evaluate(global_model, torch.utils.data.DataLoader(val_dataset, batch_size=256), device)
             cluster_scores.append(acc)
 
-        best_cluster = np.argmax(cluster_scores)
+        best_cluster = int(np.argmax(cluster_scores))
         chosen = [local_weights[i] for i in range(len(local_weights)) if labels[i] == best_cluster]
 
+        # Return aggregated weights of best cluster
         return average_weights(chosen)
 
     except Exception as e:
         print(f"[FLShield] Clustering failed: {e}, falling back to trimmed mean")
         return trimmed_mean(local_weights, beta=0.1)
 
+
 # -------------------------
-# Placeholder for other aggregators
+# FLTrust aggregation 
+# -------------------------
+def fltrust_aggregation(local_weights, root_weights, eps=1e-8):
+    """
+    Implements FLTrust aggregation with NaN-safe cosine similarity:
+    - Uses a trusted root model as reference.
+    - Scales each local update by its cosine similarity with the root update.
+    """
+    def cosine_similarity_safe(vec1, vec2):
+        vec1_flat = np.concatenate([v.cpu().numpy().flatten() for v in vec1.values()])
+        vec2_flat = np.concatenate([v.cpu().numpy().flatten() for v in vec2.values()])
+        norm1 = np.linalg.norm(vec1_flat)
+        norm2 = np.linalg.norm(vec2_flat)
+        if norm1 < eps or norm2 < eps:
+            return 0.0
+        return np.dot(vec1_flat, vec2_flat) / (norm1 * norm2)
+
+    scaled_updates = []
+    for w in local_weights:
+        sim = cosine_similarity_safe(w, root_weights)
+        # Ensure similarity is a finite number
+        if not np.isfinite(sim):
+            sim = 0.0
+        scaled_w = {k: v * sim for k, v in w.items()}
+        scaled_updates.append(scaled_w)
+
+    return average_weights(scaled_updates)
+
+
+# -------------------------
+# Krum aggregation
+# -------------------------
+def krum_aggregation(local_weights, num_to_select=1):
+    """
+    Byzantine-resilient Krum aggregation.
+    """
+    n = len(local_weights)
+    vectors = []
+    for state in local_weights:
+        vec = torch.cat([p.view(-1) for p in state.values()])
+        vectors.append(vec)
+    vectors = torch.stack(vectors)
+
+    distances = torch.cdist(vectors, vectors, p=2)
+    scores = []
+    for i in range(n):
+        sorted_distances, _ = torch.sort(distances[i])
+        score = torch.sum(sorted_distances[1:(n - num_to_select)])
+        scores.append(score.item())
+
+    selected_indices = np.argsort(scores)[:num_to_select]
+    selected_weights = [local_weights[i] for i in selected_indices]
+
+    aggregated = {}
+    for key in selected_weights[0].keys():
+        aggregated[key] = torch.mean(torch.stack([w[key] for w in selected_weights]), dim=0)
+
+    return aggregated
+
+# -------------------------
+# Placeholder for other defenses (if needed later)
 # -------------------------
 def geom_median(local_weights):
-    # TODO: Implement geometric median aggregation
     return average_weights(local_weights)
 
 def flame(local_weights):
-    # TODO: Implement FLAME aggregation
     return average_weights(local_weights)
 
 def afa(local_weights):
-    # TODO: Implement AFA aggregation
     return average_weights(local_weights)
 
 def foolsgold(local_weights):
-    # TODO: Implement FoolsGold aggregation
     return average_weights(local_weights)
+
+

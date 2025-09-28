@@ -1,209 +1,163 @@
 import argparse
-import copy
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import torch.optim as optim
-from torch.utils.data import DataLoader, random_split
-import matplotlib.pyplot as plt
-import numpy as np
-from sklearn.cluster import KMeans
+from torch.utils.data import DataLoader, Subset
 from torchvision import datasets, transforms
+import copy
+import matplotlib.pyplot as plt
+from defense import flshield_defense, trimmed_mean, average_weights, fltrust_aggregation
 
-# ---------------- Simple CNN for EMNIST ----------------
+# -------------------------
+# Simple CNN for FashionMNIST
+# -------------------------
 class SimpleCNN(nn.Module):
-    def __init__(self, num_classes=26):  # EMNIST letters
-        super(SimpleCNN, self).__init__()
-        self.conv1 = nn.Conv2d(1, 32, kernel_size=3, padding=1)
-        self.pool = nn.MaxPool2d(2, 2)
-        self.conv2 = nn.Conv2d(32, 64, kernel_size=3, padding=1)
-        self.fc1 = nn.Linear(64 * 7 * 7, 128)
-        self.fc2 = nn.Linear(128, num_classes)
+    def __init__(self):
+        super().__init__()
+        self.conv1 = nn.Conv2d(1, 32, 3, 1)
+        self.conv2 = nn.Conv2d(32, 64, 3, 1)
+        self.fc1 = nn.Linear(9216, 128)
+        self.fc2 = nn.Linear(128, 10)
+        self.dropout = nn.Dropout(0.25)
 
     def forward(self, x):
-        x = self.pool(F.relu(self.conv1(x)))
-        x = self.pool(F.relu(self.conv2(x)))
-        x = x.view(x.size(0), -1)
+        x = F.relu(self.conv1(x))
+        x = F.relu(self.conv2(x))
+        x = F.max_pool2d(x, 2)
+        x = self.dropout(x)
+        x = torch.flatten(x, 1)
         x = F.relu(self.fc1(x))
+        x = self.dropout(x)
         x = self.fc2(x)
         return x
 
-# ---------------- FLShield aggregation ----------------
-def flshield_aggregate(global_state, client_updates, bijective=False, num_clusters=5):
-    updates = np.array([np.concatenate([v.cpu().numpy().flatten() for v in u.values()]) for u in client_updates])
-    try:
-        kmeans = KMeans(n_clusters=num_clusters, random_state=0, n_init=10).fit(updates)
-        labels = kmeans.labels_
-        cluster_counts = np.bincount(labels)
-        best_cluster = np.argmax(cluster_counts)
-        selected = [client_updates[i] for i in range(len(client_updates)) if labels[i] == best_cluster]
+# -------------------------
+# Dataset loader
+# -------------------------
+def load_dataset(root_dir, num_clients=5):
+    transform = transforms.Compose([
+        transforms.ToTensor(),
+        transforms.Normalize((0.5,), (0.5,))
+    ])
+    train_dataset = datasets.FashionMNIST(root=root_dir, train=True, download=True, transform=transform)
+    test_dataset = datasets.FashionMNIST(root=root_dir, train=False, download=True, transform=transform)
 
-        new_state = {}
-        for k in global_state.keys():
-            new_state[k] = torch.mean(torch.stack([u[k].float() for u in selected]), dim=0)
-        return new_state
-    except Exception as e:
-        print("[FLShield] failed, fallback to FedAvg:", e)
-        new_state = {}
-        for k in global_state.keys():
-            new_state[k] = torch.mean(torch.stack([u[k].float() for u in client_updates]), dim=0)
-        return new_state
+    # Split dataset for clients (IID)
+    client_datasets = []
+    data_per_client = len(train_dataset) // num_clients
+    for i in range(num_clients):
+        start = i * data_per_client
+        end = start + data_per_client
+        indices = list(range(start, end))
+        client_datasets.append(Subset(train_dataset, indices))
 
-# ---------------- Targeted label flip attack ----------------
-def targeted_label_flip_attack(update):
-    # Minimal placeholder: returns update unchanged
-    return update
+    return client_datasets, test_dataset
 
-# ---------------- Local training ----------------
-def local_train(model, dataloader, device, epochs=1):
+# -------------------------
+# Local training
+# -------------------------
+def train_local(model, dataloader, optimizer, device):
     model.train()
-    optimizer = optim.Adam(model.parameters(), lr=0.001)
-    loss_fn = nn.CrossEntropyLoss()
-    for _ in range(epochs):
-        for data, target in dataloader:
-            data, target = data.to(device), target.to(device)
-            optimizer.zero_grad()
-            output = model(data)
-            loss = loss_fn(output, target)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
-            optimizer.step()
-    return {k: v.cpu() for k, v in model.state_dict().items()}
+    for data, target in dataloader:
+        data, target = data.to(device), target.to(device)
+        optimizer.zero_grad()
+        output = model(data)
+        loss = F.cross_entropy(output, target)
+        loss.backward()
+        optimizer.step()
 
-# ---------------- Evaluation ----------------
-def evaluate(model, dataloader, device):
+# -------------------------
+# Evaluation
+# -------------------------
+def evaluate_model(model, dataloader, device):
     model.eval()
-    loss_fn = nn.CrossEntropyLoss(reduction="sum")
-    total_loss, correct, total = 0.0, 0, 0
+    correct, total = 0, 0
     with torch.no_grad():
         for data, target in dataloader:
             data, target = data.to(device), target.to(device)
             output = model(data)
-            total_loss += loss_fn(output, target).item()
-            pred = output.argmax(dim=1, keepdim=True)
-            correct += pred.eq(target.view_as(pred)).sum().item()
+            pred = output.argmax(dim=1)
+            correct += (pred == target).sum().item()
             total += target.size(0)
-    avg_loss = total_loss / total
-    accuracy = 100.0 * correct / total
-    return accuracy, avg_loss
+    return correct / total
 
-# ---------------- Target transform for EMNIST ----------------
-class TargetShift(object):
-    """Shift EMNIST labels 1-26 to 0-25"""
-    def __call__(self, target):
-        return target - 1
-
-# ---------------- Federated loop ----------------
-def run_federated(train_datasets, test_dataset, device, num_clients, num_rounds, defense="none", attack=None, bijective_flshield=False):
+# -------------------------
+# Federated learning routine
+# -------------------------
+def run_federated(args, device, aggregation=None):
+    client_datasets, test_dataset = load_dataset(args.root, num_clients=args.num_clients)
     global_model = SimpleCNN().to(device)
+    root_model = copy.deepcopy(global_model)
+
     test_loader = DataLoader(test_dataset, batch_size=128, shuffle=False)
+    accuracy_list = []
 
-    acc_hist, loss_hist = [], []
+    for rnd in range(args.num_rounds):
+        local_weights = []
 
-    for rnd in range(num_rounds):
-        print(f"[INFO] --- Round {rnd+1} ({defense}) ---")
+        # Local training
+        for client_data in client_datasets:
+            model = copy.deepcopy(global_model).to(device)
+            optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
+            train_local(model, DataLoader(client_data, batch_size=64, shuffle=True), optimizer, device)
+            local_weights.append(copy.deepcopy(model.state_dict()))
 
-        client_updates = []
-        for i in range(num_clients):
-            local_model = copy.deepcopy(global_model).to(device)
-            dataloader = DataLoader(train_datasets[i], batch_size=64, shuffle=True)
-
-            update = local_train(local_model, dataloader, device, epochs=1)
-
-            if attack is not None and i < num_clients // 5:  # 20% attackers
-                update = targeted_label_flip_attack(update)
-
-            client_updates.append(update)
-
-        # Aggregate
-        if defense == "flshield":
-            new_state = flshield_aggregate(global_model.state_dict(), client_updates, bijective=bijective_flshield)
+        # Aggregation
+        agg_type = aggregation if aggregation else args.aggregation
+        if agg_type == 'average':
+            aggregated = average_weights(local_weights)
+        elif agg_type == 'trimmed':
+            aggregated = trimmed_mean(local_weights)
+        elif agg_type == 'flshield':
+            aggregated = flshield_defense(local_weights, global_model, test_dataset)
+        elif agg_type == 'fltrust':
+            aggregated = fltrust_aggregation(local_weights, root_model.state_dict())
         else:
-            new_state = copy.deepcopy(global_model.state_dict())
-            for k in new_state.keys():
-                new_state[k] = torch.mean(torch.stack([u[k].float() for u in client_updates]), dim=0)
+            aggregated = average_weights(local_weights)
 
-        global_model.load_state_dict(new_state)
+        global_model.load_state_dict(aggregated)
+        acc = evaluate_model(global_model, test_loader, device)
+        accuracy_list.append(acc)
+        print(f"[{agg_type}] Round {rnd+1}/{args.num_rounds} - Test Accuracy: {acc*100:.2f}%")
 
-        # Evaluate
-        acc, test_loss = evaluate(global_model, test_loader, device)
-        acc_hist.append(acc)
-        loss_hist.append(test_loss)
-        print(f"[INFO] Round {rnd+1} Test Accuracy: {acc:.2f}% | Test Loss: {test_loss:.4f}")
+    return accuracy_list
 
-    return acc_hist, loss_hist
-
-# ---------------- Main ----------------
-if __name__ == "__main__":
+# -------------------------
+# Main
+# -------------------------
+def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--dataset", type=str, default="emnist")
-    parser.add_argument("--num_clients", type=int, default=20)
-    parser.add_argument("--num_rounds", type=int, default=10)
-    parser.add_argument("--aggregation_method", type=str, default="fedavg")
-    parser.add_argument("--bijective_flshield", action="store_true")
-    parser.add_argument("--attack_method", type=str, default=None)
-    parser.add_argument("--noniid", type=str, default="iid")
+    parser.add_argument('--dataset', default='fashionmnist')
+    parser.add_argument('--num_clients', type=int, default=5)
+    parser.add_argument('--num_rounds', type=int, default=5)
+    parser.add_argument('--aggregation', type=str, default='fltrust')
+    parser.add_argument('--root', type=str, default='./data')
+    parser.add_argument('--device', type=str, default='cpu')
+    parser.add_argument('--compare', action='store_true', help="Compare multiple aggregations")
     args = parser.parse_args()
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device(args.device)
+    print(f"[INFO] Using device: {device}")
 
-    # ---------------- Load EMNIST ----------------
-    transform = transforms.Compose([transforms.ToTensor()])
-    target_transform = TargetShift()
-    full_train = datasets.EMNIST("./data", split="letters", train=True, download=True,
-                                 transform=transform, target_transform=target_transform)
-    test_dataset = datasets.EMNIST("./data", split="letters", train=False, download=True,
-                                   transform=transform, target_transform=target_transform)
+    if args.compare:
+        aggregations = ['average', 'trimmed', 'flshield', 'fltrust']
+        results = {}
+        for agg in aggregations:
+            print(f"\n=== Running aggregation: {agg} ===")
+            acc_list = run_federated(args, device, aggregation=agg)
+            results[agg] = acc_list
 
-    # Split dataset among clients
-    if args.noniid == "dirichlet":
-        # Simple Dirichlet split
-        class_counts = np.zeros(26)
-        for _, target in full_train:
-            class_counts[target] += 1
-        proportions = class_counts / class_counts.sum()
-        sizes = [int(len(full_train) * p) for p in proportions]
-        train_datasets = random_split(full_train, [len(full_train)//args.num_clients]*args.num_clients)
+        # Plot results
+        for agg, acc_list in results.items():
+            plt.plot(range(1, args.num_rounds+1), [a*100 for a in acc_list], label=agg)
+        plt.xlabel('Round')
+        plt.ylabel('Test Accuracy (%)')
+        plt.title('Federated Learning Aggregation Comparison')
+        plt.legend()
+        plt.grid(True)
+        plt.show()
     else:
-        # IID split
-        train_datasets = random_split(full_train, [len(full_train)//args.num_clients]*args.num_clients)
+        run_federated(args, device)
 
-    # ---------------- Run federated learning ----------------
-    acc_no_def, loss_no_def = run_federated(
-        train_datasets, test_dataset, device, args.num_clients, args.num_rounds,
-        defense="none", attack=args.attack_method
-    )
-
-    acc_flshield, loss_flshield = run_federated(
-        train_datasets, test_dataset, device, args.num_clients, args.num_rounds,
-        defense="flshield", attack=args.attack_method, bijective_flshield=args.bijective_flshield
-    )
-
-    # ---------------- Plot results ----------------
-    rounds = range(1, args.num_rounds + 1)
-    plt.figure(figsize=(12, 5))
-
-    # Accuracy
-    plt.subplot(1, 2, 1)
-    plt.plot(rounds, acc_no_def, label="No Defense", marker="o")
-    plt.plot(rounds, acc_flshield, label="FLShield", marker="x")
-    plt.xlabel("Rounds")
-    plt.ylabel("Test Accuracy (%)")
-    plt.title("Federated Learning Accuracy")
-    plt.legend()
-    plt.grid(True)
-
-    # Loss
-    plt.subplot(1, 2, 2)
-    plt.plot(rounds, loss_no_def, label="No Defense", marker="o")
-    plt.plot(rounds, loss_flshield, label="FLShield", marker="x")
-    plt.xlabel("Rounds")
-    plt.ylabel("Test Loss")
-    plt.title("Federated Learning Loss")
-    plt.legend()
-    plt.grid(True)
-
-    plt.tight_layout()
-    plt.savefig("RESULT/accuracy_loss.png")
-    plt.show()
-
+if __name__ == "__main__":
+    main()
