@@ -3,9 +3,11 @@ import copy
 import torch
 import numpy as np
 from utils import get_dataset, average_weights, exp_details
-from models import get_model
+from model import get_model
 from attacks import min_max_attack
-from defenses import trimmed_mean, flshield_defense   # NEW
+from defense import flshield_defense, trimmed_mean   # defense.py has trimmed_mean
+from FLShield import FLShield      # FLShield.py has FLShield class/function
+
 
 # ================================================================
 # Training loop for federated learning with attacks + defenses
